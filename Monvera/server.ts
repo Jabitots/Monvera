@@ -5,6 +5,8 @@ import express from 'express';
 import path from 'path';
 import { createServer as createViteServer } from 'vite';
 import { connectDB } from './backend/config/db.js';
+import { assertAuthSecretConfigured, ensureInitialProprietor } from './backend/services/authService.js';
+import { recoverPendingOrderMutations } from './backend/services/businessService.js';
 import { seedInitialDataIfEmpty } from './backend/services/seedService.js';
 import { createApiApp } from './backend/app.js';
 
@@ -12,7 +14,10 @@ const PORT = Number(process.env.PORT || 3000);
 const isProduction = process.env.NODE_ENV === 'production';
 
 async function bootstrap() {
+  assertAuthSecretConfigured();
   await connectDB();
+  await recoverPendingOrderMutations();
+  await ensureInitialProprietor();
   await seedInitialDataIfEmpty();
 
   const app = createApiApp();

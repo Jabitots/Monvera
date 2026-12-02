@@ -2,6 +2,8 @@ import React from 'react';
 import { LogOut } from 'lucide-react';
 import { formatHeaderDate } from '../utils/formatters';
 import { useAuth } from '../hooks/useAuth';
+import { useToast } from '../hooks/useToast';
+import { extractApiError } from '../services/api';
 
 interface HeaderProps {
   pageTitle: string;
@@ -15,6 +17,7 @@ export const Header: React.FC<HeaderProps> = ({
   metaInfo,
 }) => {
   const { user, logout } = useAuth();
+  const { notify } = useToast();
   const todayFormatted = formatHeaderDate();
 
   const initials = user?.initials || 'JB';
@@ -72,7 +75,11 @@ export const Header: React.FC<HeaderProps> = ({
 
         <button
           type="button"
-          onClick={logout}
+          onClick={() => {
+            void logout().catch((error: unknown) => {
+              notify(extractApiError(error).message, 'error');
+            });
+          }}
           aria-label="Sign out"
           title="Sign out"
           className="btn-soft inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[var(--color-border-strong)] bg-[var(--color-surface-white)] text-xs font-medium text-[var(--color-ink-muted)] hover:text-[#7D332B] hover:border-[#D9B6B1] hover:bg-[#FDF8F7] whitespace-nowrap shrink-0"

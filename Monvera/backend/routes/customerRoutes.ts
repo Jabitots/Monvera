@@ -9,9 +9,14 @@ import {
   updateCustomer,
 } from '../controllers/customerController.js';
 import { validateCustomerPatch, validateCustomerPayload } from '../middleware/validationMiddleware.js';
+import {
+  requireAuth,
+  requireModulePermission,
+} from '../middleware/authMiddleware.js';
 
 const router = Router();
 router.param('id', (req, _res, next, id) => next(mongoose.isObjectIdOrHexString(id) ? undefined : new AppError('Invalid resource identifier format', 400)));
+router.use(requireAuth, requireModulePermission('customers'));
 
 router.get('/', getCustomers);
 router.get('/:id', getCustomer);

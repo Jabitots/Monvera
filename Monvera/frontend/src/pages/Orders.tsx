@@ -25,6 +25,7 @@ import { Customer, Order, OrderStatus, Product } from '../types';
 import { formatCurrency, formatShortDate } from '../utils/formatters';
 import { useDebounce } from '../hooks/useDebounce';
 import { useToast } from '../hooks/useToast';
+import { useAuth } from '../hooks/useAuth';
 import { EDITORIAL_EASE, RevealBlock } from '../components/MotionPrimitives';
 
 const STATUS_TABS: Array<'All' | OrderStatus> = [
@@ -37,6 +38,12 @@ const STATUS_TABS: Array<'All' | OrderStatus> = [
 
 export const Orders: React.FC = () => {
   const { notify } = useToast();
+  const { user } = useAuth();
+  const canEditOrderContents =
+    user?.role === 'Proprietor' ||
+    (user?.role === 'Staff' &&
+      user.permissions.includes('products') &&
+      user.permissions.includes('customers'));
   const [orders, setOrders] = useState<Order[]>([]);
   const [statusSummary, setStatusSummary] = useState({
     All: 0,
@@ -129,7 +136,7 @@ export const Orders: React.FC = () => {
   };
 
   const handleFormSubmit = async (values: {
-    customerId: string;
+    customerId?: string;
     orderItems: Array<{ productId: string; quantity: number }>;
     status: OrderStatus;
     notes?: string;
@@ -140,7 +147,13 @@ export const Orders: React.FC = () => {
         const res = await ordersApi.update(editingOrder._id, values);
         notify(res.message, 'success');
       } else {
-        const res = await ordersApi.create(values);
+        if (!values.customerId) {
+          throw new Error('Select a customer before creating an order.');
+        }
+        const res = await ordersApi.create({
+          ...values,
+          customerId: values.customerId,
+        });
         notify(res.message, 'success');
       }
       setFormOpen(false);
@@ -205,6 +218,7 @@ export const Orders: React.FC = () => {
       render: (o) => {
         const name =
           o.customer?.fullName ||
+          o.portalUser?.fullName ||
           (typeof o.customerId === 'object' && o.customerId
             ? o.customerId.fullName
             : 'Customer');
@@ -266,17 +280,19 @@ export const Orders: React.FC = () => {
           >
             <Eye className="w-4 h-4" />
           </button>
-          <button
-            type="button"
-            onClick={(e) => {
-              e.stopPropagation();
-              handleOpenEdit(o);
-            }}
-            aria-label={`Edit ${o.orderNumber}`}
-            className="btn-soft p-2 rounded-lg bg-white text-[var(--color-ink-muted)] hover:text-[var(--color-forest)] hover:bg-[var(--color-cream)]"
-          >
-            <Pencil className="w-4 h-4" />
-          </button>
+          {canEditOrderContents ? (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                handleOpenEdit(o);
+              }}
+              aria-label={`Edit ${o.orderNumber}`}
+              className="btn-soft p-2 rounded-lg bg-white text-[var(--color-ink-muted)] hover:text-[var(--color-forest)] hover:bg-[var(--color-cream)]"
+            >
+              <Pencil className="w-4 h-4" />
+            </button>
+          ) : null}
           <button
             type="button"
             onClick={(e) => {
@@ -312,14 +328,16 @@ export const Orders: React.FC = () => {
             </p>
           </div>
 
-          <button
-            type="button"
-            onClick={handleOpenCreate}
-            className="btn-forest btn-shimmer inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl text-sm font-medium bg-[#1E3B2F] text-[#F5F0E6] hover:bg-[#152B22] self-start md:self-auto whitespace-nowrap shrink-0"
-          >
-            <Plus className="w-4 h-4" />
-            Create Order
-          </button>
+          {canEditOrderContents ? (
+            <button
+              type="button"
+              onClick={handleOpenCreate}
+              className="btn-forest btn-shimmer inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl text-sm font-medium bg-[#1E3B2F] text-[#F5F0E6] hover:bg-[#152B22] self-start md:self-auto whitespace-nowrap shrink-0"
+            >
+              <Plus className="w-4 h-4" />
+              Create Order
+            </button>
+          ) : null}
         </section>
 
         {/* Status Summary Tabs & Search / Date Filters */}
@@ -421,7 +439,7 @@ export const Orders: React.FC = () => {
           onRowClick={(o) => setDetailOrder(o)}
           emptyTitle="No orders match your filters"
           emptyDescription="Adjust your status or date range filters, or create a new customer order."
-          emptyAction={
+          emptyAction={canEditOrderContents ? (
             <button
               type="button"
               onClick={handleOpenCreate}
@@ -430,7 +448,7 @@ export const Orders: React.FC = () => {
               <Plus className="w-4 h-4" />
               Create Order
             </button>
-          }
+          ) : null}
         />
         </RevealBlock>
 
@@ -502,23 +520,31 @@ export const Orders: React.FC = () => {
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 p-4 rounded-xl bg-[var(--color-surface-white)] border border-[var(--color-border)]">
               <div className="space-y-1">
                 <span className="text-[11px] font-semibold uppercase tracking-wider text-[var(--color-ink-subtle)]">
-                  Customer Record
+                  {detailOrder.portalUser ? 'Customer Account' : 'Customer Record'}
                 </span>
                 <p className="text-sm font-semibold text-[var(--color-ink)]">
                   {detailOrder.customer?.fullName ||
+                    detailOrder.portalUser?.fullName ||
                     (typeof detailOrder.customerId === 'object' &&
                     detailOrder.customerId
                       ? detailOrder.customerId.fullName
                       : 'Customer')}
                 </p>
-                {detailOrder.customer?.email ? (
+                {detailOrder.customer?.email || detailOrder.portalUser?.email ? (
                   <p className="text-xs text-[var(--color-ink-muted)]">
-                    {detailOrder.customer.email}
+                    {detailOrder.customer?.email || detailOrder.portalUser?.email}
                   </p>
                 ) : null}
-                {detailOrder.customer?.address ? (
+                {detailOrder.customer?.contactNumber ||
+                detailOrder.portalUser?.contactNumber ? (
+                  <p className="text-xs text-[var(--color-ink-muted)]">
+                    {detailOrder.customer?.contactNumber ||
+                      detailOrder.portalUser?.contactNumber}
+                  </p>
+                ) : null}
+                {detailOrder.customer?.address || detailOrder.portalUser?.address ? (
                   <p className="text-xs text-[var(--color-ink-subtle)]">
-                    {detailOrder.customer.address}
+                    {detailOrder.customer?.address || detailOrder.portalUser?.address}
                   </p>
                 ) : null}
               </div>

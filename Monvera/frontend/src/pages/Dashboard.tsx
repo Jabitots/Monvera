@@ -126,14 +126,20 @@ export const Dashboard: React.FC = () => {
   };
 
   const handleCreateOrder = async (values: {
-    customerId: string;
+    customerId?: string;
     orderItems: Array<{ productId: string; quantity: number }>;
     status: OrderStatus;
     notes?: string;
   }) => {
     setSubmittingOrder(true);
     try {
-      await ordersApi.create(values);
+      if (!values.customerId) {
+        throw new Error('Select a customer before creating an order.');
+      }
+      await ordersApi.create({
+        ...values,
+        customerId: values.customerId,
+      });
       notify('Order recorded and inventory synchronized.', 'success');
       setOrderModalOpen(false);
       await loadDashboard();

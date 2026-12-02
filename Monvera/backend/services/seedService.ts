@@ -1,8 +1,5 @@
 import { getDatabaseState } from '../config/db.js';
-import { Product } from '../models/Product.js';
 import { Customer } from '../models/Customer.js';
-import { Order } from '../models/Order.js';
-import { ensureDefaultUser } from './authService.js';
 import {
   generateObjectId,
   readLocalStore,
@@ -330,72 +327,9 @@ const syncDiverseCustomersInExistingStore = async (): Promise<void> => {
 
 export const seedInitialDataIfEmpty = async (): Promise<void> => {
   if (process.env.SEED_INITIAL_DATA !== 'true') return;
-  await ensureDefaultUser();
   const { mode } = getDatabaseState();
 
-  if (mode === 'mongodb') {
-    const [pCount, cCount, oCount] = await Promise.all([
-      Product.countDocuments(),
-      Customer.countDocuments(),
-      Order.countDocuments(),
-    ]);
-    if (pCount > 0 || cCount > 0 || oCount > 0) {
-      return;
-    }
-
-    const products = await Product.insertMany(SEED_PRODUCTS);
-    const customers = await Customer.insertMany(SEED_CUSTOMERS);
-
-    const buildOrder = (
-      num: number,
-      custIdx: number,
-      items: Array<{ prodIdx: number; qty: number }>,
-      status: 'Pending' | 'Processing' | 'Completed' | 'Cancelled',
-      daysBack: number
-    ) => {
-      const orderItems = items.map(({ prodIdx, qty }) => {
-        const p = products[prodIdx];
-        return {
-          productId: p._id,
-          productName: p.productName,
-          quantity: qty,
-          unitPrice: p.price,
-          subtotal: Number((p.price * qty).toFixed(2)),
-        };
-      });
-      const totalAmount = Number(
-        orderItems.reduce((sum, i) => sum + i.subtotal, 0).toFixed(2)
-      );
-      const dt = daysAgo(daysBack, 9 + (num % 8));
-      return {
-        orderNumber: `ORD-2026-${String(num).padStart(4, '0')}`,
-        customerId: customers[custIdx]._id,
-        orderItems,
-        totalAmount,
-        status,
-        stockDeducted: status !== 'Cancelled',
-        orderDate: dt,
-        notes: status === 'Pending' ? 'Gift wrapping requested in linen cloth.' : '',
-        createdAt: dt,
-        updatedAt: dt,
-      };
-    };
-
-    const seedOrders = [
-      buildOrder(101, 0, [{ prodIdx: 0, qty: 2 }, { prodIdx: 2, qty: 3 }], 'Completed', 46),
-      buildOrder(102, 1, [{ prodIdx: 3, qty: 1 }, { prodIdx: 1, qty: 2 }], 'Completed', 32),
-      buildOrder(103, 2, [{ prodIdx: 5, qty: 2 }, { prodIdx: 4, qty: 4 }], 'Completed', 19),
-      buildOrder(104, 3, [{ prodIdx: 1, qty: 1 }, { prodIdx: 2, qty: 2 }], 'Completed', 11),
-      buildOrder(105, 4, [{ prodIdx: 0, qty: 3 }, { prodIdx: 5, qty: 1 }], 'Completed', 6),
-      buildOrder(106, 5, [{ prodIdx: 3, qty: 2 }, { prodIdx: 4, qty: 2 }], 'Processing', 3),
-      buildOrder(107, 7, [{ prodIdx: 2, qty: 4 }, { prodIdx: 0, qty: 1 }], 'Completed', 1),
-      buildOrder(108, 10, [{ prodIdx: 5, qty: 2 }, { prodIdx: 1, qty: 1 }], 'Pending', 0),
-    ];
-
-    await Order.insertMany(seedOrders);
-    console.log('[Seed] Initialized MongoDB with curated artisan catalog & international customers.');
-    return;
-  }
+  if (mode !== 'local-store') return;
 
   // Local store seed (runs once when initialized === false)
   const store = readLocalStore();

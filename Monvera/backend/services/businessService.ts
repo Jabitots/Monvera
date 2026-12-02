@@ -1,9 +1,15 @@
+import crypto from 'crypto';
 import mongoose, { ClientSession } from 'mongoose';
 import { getDatabaseState } from '../config/db.js';
 import { AppError } from '../middleware/errorMiddleware.js';
 import { Product } from '../models/Product.js';
 import { Customer } from '../models/Customer.js';
 import { Order, OrderStatus } from '../models/Order.js';
+import { InventoryMutationLock } from '../models/InventoryMutationLock.js';
+import {
+  IOrderMutationSnapshot,
+  OrderMutationJournal,
+} from '../models/OrderMutationJournal.js';
 import {
   generateObjectId,
   LocalCustomer,
@@ -59,24 +65,163 @@ const consolidateItems = (
   }));
 };
 
-async function runMongoTransaction<T>(
-  fn: (session: ClientSession | null) => Promise<T>
-): Promise<T> {
-  const { supportsTransactions } = getDatabaseState();
-  if (!supportsTransactions) {
-    throw new AppError('Order inventory operations require MongoDB transactions. Configure Atlas or a replica set.', 503);
-  }
-  const session = await mongoose.startSession();
-  try {
-    let result!: T;
-    await session.withTransaction(async () => {
-      result = await fn(session);
-    });
-    return result;
-  } finally {
-    await session.endSession();
-  }
+interface MongoMutationJournal {
+  snapshot: (
+    collection: IOrderMutationSnapshot['targetCollection'],
+    documentId: mongoose.Types.ObjectId
+  ) => Promise<void>;
 }
+
+const pause = (milliseconds: number) =>
+  new Promise((resolve) => setTimeout(resolve, milliseconds));
+
+const withInventoryMutationLock = async <T>(
+  fn: () => Promise<T>,
+  waitMilliseconds = 30_000
+): Promise<T> => {
+  const ownerId = crypto.randomUUID();
+  const waitUntil = Date.now() + waitMilliseconds;
+  let acquired = false;
+  while (!acquired && Date.now() < waitUntil) {
+    const now = new Date();
+    const claimed = await InventoryMutationLock.findOneAndUpdate(
+      { _id: 'inventory', lockedUntil: { $lte: now } },
+      { $set: { ownerId, lockedUntil: new Date(now.getTime() + 5 * 60_000) } },
+      { returnDocument: 'after' }
+    );
+    if (claimed) {
+      acquired = true;
+      break;
+    }
+    try {
+      await InventoryMutationLock.create({
+        _id: 'inventory',
+        ownerId,
+        lockedUntil: new Date(now.getTime() + 5 * 60_000),
+      });
+      acquired = true;
+    } catch (error) {
+      if (
+        !(error instanceof mongoose.mongo.MongoServerError) ||
+        error.code !== 11000
+      ) {
+        throw error;
+      }
+      await pause(100);
+    }
+  }
+  if (!acquired) {
+    throw new AppError('Another inventory update is still in progress. Please retry.', 503);
+  }
+
+  try {
+    return await fn();
+  } finally {
+    await InventoryMutationLock.deleteOne({ _id: 'inventory', ownerId });
+  }
+};
+
+const restoreJournal = async (journalId: mongoose.Types.ObjectId | string) => {
+  const journal = await OrderMutationJournal.findById(journalId).lean();
+  if (!journal) return;
+
+  for (const snapshot of [...journal.snapshots].reverse()) {
+    const collection =
+      snapshot.targetCollection === 'products'
+        ? Product.collection
+        : Order.collection;
+    if (snapshot.existed && snapshot.document) {
+      await collection.replaceOne(
+        { _id: snapshot.documentId },
+        snapshot.document,
+        { upsert: true }
+      );
+    } else {
+      await collection.deleteOne({ _id: snapshot.documentId });
+    }
+  }
+  await OrderMutationJournal.deleteOne({ _id: journal._id });
+};
+
+const runMongoTransaction = async <T>(
+  fn: (
+    session: ClientSession | null,
+    journal: MongoMutationJournal
+  ) => Promise<T>
+): Promise<T> => {
+  const { supportsTransactions } = getDatabaseState();
+  return withInventoryMutationLock(async () => {
+    if (supportsTransactions) {
+      const session = await mongoose.startSession();
+      const noJournal: MongoMutationJournal = { snapshot: async () => undefined };
+      try {
+        let result!: T;
+        await session.withTransaction(async () => {
+          result = await fn(session, noJournal);
+        });
+        return result;
+      } finally {
+        await session.endSession();
+      }
+    }
+
+    const journal = await OrderMutationJournal.create({ snapshots: [] });
+    const snapshotted = new Set<string>();
+    const journalWriter: MongoMutationJournal = {
+      snapshot: async (collectionName, documentId) => {
+        const key = `${collectionName}:${documentId.toHexString()}`;
+        if (snapshotted.has(key)) return;
+        const target =
+          collectionName === 'products' ? Product.collection : Order.collection;
+        const document = await target.findOne({ _id: documentId });
+        const snapshot: IOrderMutationSnapshot = {
+          targetCollection: collectionName,
+          documentId,
+          existed: Boolean(document),
+          ...(document ? { document } : {}),
+        };
+        await OrderMutationJournal.updateOne(
+          { _id: journal._id },
+          { $push: { snapshots: snapshot } }
+        );
+        snapshotted.add(key);
+      },
+    };
+
+    try {
+      const result = await fn(null, journalWriter);
+      await OrderMutationJournal.deleteOne({ _id: journal._id });
+      return result;
+    } catch (error) {
+      try {
+        await restoreJournal(journal._id);
+      } catch (rollbackError) {
+        console.error('[Orders] Mutation rollback failed; recovery journal retained.', rollbackError);
+        throw new AppError(
+          'Order update failed and automatic rollback could not finish. The pending recovery journal will be retried on server startup.',
+          500
+        );
+      }
+      throw error;
+    }
+  });
+};
+
+export const recoverPendingOrderMutations = async (): Promise<void> => {
+  if (getDatabaseState().mode !== 'mongodb') return;
+  await withInventoryMutationLock(async () => {
+    const pending = await OrderMutationJournal.find().select('_id').lean();
+    for (const journal of pending) {
+      await restoreJournal(journal._id);
+    }
+    if (pending.length > 0) {
+      console.warn(`[Orders] Recovered ${pending.length} interrupted inventory mutation(s).`);
+    }
+  }, 5 * 60_000 + 30_000);
+};
+
+const withProductMutationLock = <T>(fn: () => Promise<T>): Promise<T> =>
+  withInventoryMutationLock(fn);
 
 /* ===========================
    PRODUCTS
@@ -212,6 +357,90 @@ export const getProductById = async (id: string) => {
   return product;
 };
 
+export const listPublicCatalog = async (params: {
+  search?: string;
+  page?: number;
+  limit?: number;
+}) => {
+  const search = params.search?.trim() || '';
+  const page = params.page || 1;
+  const limit = params.limit || 50;
+  if (getDatabaseState().mode === 'mongodb') {
+    const filter: Record<string, unknown> = {
+      isArchived: { $ne: true },
+      stockQuantity: { $gt: 0 },
+    };
+    if (search) {
+      const literalSearch = search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      filter.$or = [
+        { productName: { $regex: literalSearch, $options: 'i' } },
+        { description: { $regex: literalSearch, $options: 'i' } },
+        { category: { $regex: literalSearch, $options: 'i' } },
+      ];
+    }
+    const [products, total, categories] = await Promise.all([
+      Product.find(filter)
+        .select('productName description category price image')
+        .sort({ productName: 1 })
+        .skip((page - 1) * limit)
+        .limit(limit)
+        .lean(),
+      Product.countDocuments(filter),
+      Product.distinct('category', {
+        isArchived: { $ne: true },
+        stockQuantity: { $gt: 0 },
+      }),
+    ]);
+    return {
+      items: products.map((product) => ({ ...product, isAvailable: true })),
+      total,
+      page,
+      limit,
+      totalPages: Math.max(1, Math.ceil(total / limit)),
+      categories: (categories as string[]).sort(),
+    };
+  }
+
+  const store = readLocalStore();
+  const query = search.toLowerCase();
+  const availableProducts = store.products.filter(
+    (product) =>
+      !product.isArchived &&
+      product.stockQuantity > 0 &&
+      (!query ||
+        product.productName.toLowerCase().includes(query) ||
+        product.description.toLowerCase().includes(query) ||
+        product.category.toLowerCase().includes(query))
+  );
+  const total = availableProducts.length;
+  const items = availableProducts
+    .sort((a, b) => a.productName.localeCompare(b.productName))
+    .slice((page - 1) * limit, page * limit)
+    .map(({ _id, productName, description, category, price, image }) => ({
+      _id,
+      productName,
+      description,
+      category,
+      price,
+      image,
+      isAvailable: true,
+    }));
+  return {
+    items,
+    total,
+    page,
+    limit,
+    totalPages: Math.max(1, Math.ceil(total / limit)),
+    categories: Array.from(
+      new Set(
+        store.products
+          .filter((product) => !product.isArchived && product.stockQuantity > 0)
+          .map((product) => product.category)
+      )
+    ).sort(),
+  };
+};
+
 export const createProduct = async (payload: {
   productName: string;
   description: string;
@@ -222,12 +451,14 @@ export const createProduct = async (payload: {
 }) => {
   const { mode } = getDatabaseState();
   if (mode === 'mongodb') {
-    const created = await Product.create({
-      ...payload,
-      image: payload.image || '',
-      isArchived: false,
+    return withProductMutationLock(async () => {
+      const created = await Product.create({
+        ...payload,
+        image: payload.image || '',
+        isArchived: false,
+      });
+      return created.toObject();
     });
-    return created.toObject();
   }
 
   const store = readLocalStore();
@@ -263,13 +494,15 @@ export const updateProduct = async (
 ) => {
   const { mode } = getDatabaseState();
   if (mode === 'mongodb') {
-    const updated = await Product.findByIdAndUpdate(
-      id,
-      { $set: payload },
-      { new: true, runValidators: true }
-    ).lean();
-    if (!updated) throw new AppError('Product not found', 404);
-    return updated;
+    return withProductMutationLock(async () => {
+      const updated = await Product.findByIdAndUpdate(
+        id,
+        { $set: payload },
+        { returnDocument: 'after', runValidators: true }
+      ).lean();
+      if (!updated) throw new AppError('Product not found', 404);
+      return updated;
+    });
   }
 
   const store = readLocalStore();
@@ -288,31 +521,33 @@ export const updateProduct = async (
 export const deleteOrArchiveProduct = async (id: string, archiveOnly = false) => {
   const { mode } = getDatabaseState();
   if (mode === 'mongodb') {
-    const product = await Product.findById(id);
-    if (!product) throw new AppError('Product not found', 404);
+    return withProductMutationLock(async () => {
+      const product = await Product.findById(id);
+      if (!product) throw new AppError('Product not found', 404);
 
-    const hasOrders = await Order.exists({ 'orderItems.productId': id });
-    if (hasOrders) {
+      const hasOrders = await Order.exists({ 'orderItems.productId': id });
+      if (hasOrders) {
+        if (archiveOnly) {
+          product.isArchived = true;
+          await product.save();
+          return { action: 'archived', product: product.toObject() };
+        }
+        throw new AppError(
+          'This product appears in existing order history and cannot be permanently deleted. You may archive it instead to preserve historical order ledgers.',
+          409,
+          { canArchive: true }
+        );
+      }
+
       if (archiveOnly) {
         product.isArchived = true;
         await product.save();
         return { action: 'archived', product: product.toObject() };
       }
-      throw new AppError(
-        'This product appears in existing order history and cannot be permanently deleted. You may archive it instead to preserve historical order ledgers.',
-        409,
-        { canArchive: true }
-      );
-    }
 
-    if (archiveOnly) {
-      product.isArchived = true;
-      await product.save();
-      return { action: 'archived', product: product.toObject() };
-    }
-
-    await Product.findByIdAndDelete(id);
-    return { action: 'deleted', _id: id };
+      await Product.findByIdAndDelete(id);
+      return { action: 'deleted', _id: id };
+    });
   }
 
   const store = readLocalStore();
@@ -445,7 +680,7 @@ export const listCustomers = async (params: CustomerQueryParams) => {
     { orderCount: number; totalSpent: number; lastOrderDate: string | null }
   >();
   for (const o of store.orders) {
-    if (o.status === 'Cancelled') continue;
+    if (o.status === 'Cancelled' || !o.customerId) continue;
     const curr = statsByCustomer.get(o.customerId) || {
       orderCount: 0,
       totalSpent: 0,
@@ -598,7 +833,7 @@ export const updateCustomer = async (
     const updated = await Customer.findByIdAndUpdate(
       id,
       { $set: payload },
-      { new: true, runValidators: true }
+      { returnDocument: 'after', runValidators: true }
     ).lean();
     if (!updated) throw new AppError('Customer not found', 404);
     return updated;
@@ -713,6 +948,7 @@ export const listOrders = async (params: OrderQueryParams) => {
 
     let allMatching = await Order.find(filter)
       .populate('customerId', 'fullName email contactNumber address')
+      .populate('portalUserId', 'fullName email contactNumber address')
       .sort({ orderDate: -1 })
       .lean();
 
@@ -720,11 +956,14 @@ export const listOrders = async (params: OrderQueryParams) => {
       const q = search.trim().toLowerCase();
       allMatching = allMatching.filter((o) => {
         const cust = o.customerId as unknown as { fullName?: string; email?: string } | null;
+        const portalUser = o.portalUserId as unknown as { fullName?: string; email?: string } | null;
         return (
           o.orderNumber.toLowerCase().includes(q) ||
           String(o._id).toLowerCase().includes(q) ||
           (cust?.fullName || '').toLowerCase().includes(q) ||
-          (cust?.email || '').toLowerCase().includes(q)
+          (cust?.email || '').toLowerCase().includes(q) ||
+          (portalUser?.fullName || '').toLowerCase().includes(q) ||
+          (portalUser?.email || '').toLowerCase().includes(q)
         );
       });
     }
@@ -748,6 +987,7 @@ export const listOrders = async (params: OrderQueryParams) => {
     const items = allMatching.slice(start, start + limit).map((o) => ({
       ...o,
       customer: o.customerId,
+      portalUser: o.portalUserId,
     }));
 
     return {
@@ -762,6 +1002,7 @@ export const listOrders = async (params: OrderQueryParams) => {
 
   const store = readLocalStore();
   const customerMap = new Map(store.customers.map((c) => [c._id, c]));
+  const userMap = new Map(store.users.map((user) => [user._id, user]));
 
   const statusSummary = {
     All: store.orders.length,
@@ -776,7 +1017,13 @@ export const listOrders = async (params: OrderQueryParams) => {
 
   let items = store.orders.map((o) => ({
     ...o,
-    customer: customerMap.get(o.customerId) || null,
+    customer: o.customerId ? customerMap.get(o.customerId) || null : null,
+    portalUser: o.portalUserId
+      ? (() => {
+          const user = userMap.get(o.portalUserId);
+          return user ? { _id: user._id, fullName: user.fullName, email: user.email } : null;
+        })()
+      : null,
   }));
 
   if (status && status !== 'All') {
@@ -800,7 +1047,9 @@ export const listOrders = async (params: OrderQueryParams) => {
         o.orderNumber.toLowerCase().includes(q) ||
         o._id.toLowerCase().includes(q) ||
         (o.customer?.fullName || '').toLowerCase().includes(q) ||
-        (o.customer?.email || '').toLowerCase().includes(q)
+        (o.customer?.email || '').toLowerCase().includes(q) ||
+        (o.portalUser?.fullName || '').toLowerCase().includes(q) ||
+        (o.portalUser?.email || '').toLowerCase().includes(q)
     );
   }
 
@@ -827,20 +1076,78 @@ export const getOrderById = async (id: string) => {
   if (mode === 'mongodb') {
     const order = await Order.findById(id)
       .populate('customerId', 'fullName email contactNumber address')
+      .populate('portalUserId', 'fullName email contactNumber address')
       .lean();
     if (!order) throw new AppError('Order not found', 404);
-    return { ...order, customer: order.customerId };
+    return {
+      ...order,
+      customer: order.customerId,
+      portalUser: order.portalUserId,
+    };
   }
 
   const store = readLocalStore();
   const order = store.orders.find((o) => o._id === id);
   if (!order) throw new AppError('Order not found', 404);
-  const customer = store.customers.find((c) => c._id === order.customerId) || null;
-  return { ...order, customer };
+  const customer = order.customerId
+    ? store.customers.find((c) => c._id === order.customerId) || null
+    : null;
+  const user = order.portalUserId
+    ? store.users.find((item) => item._id === order.portalUserId)
+    : null;
+  const portalUser = user
+    ? { _id: user._id, fullName: user.fullName, email: user.email }
+    : null;
+  return { ...order, customer, portalUser };
+};
+
+export const listPortalOrders = async (portalUserId: string) => {
+  if (getDatabaseState().mode === 'mongodb') {
+    return Order.find({ portalUserId })
+      .select('orderNumber orderItems totalAmount status orderDate notes createdAt updatedAt')
+      .sort({ orderDate: -1 })
+      .lean();
+  }
+  return readLocalStore()
+    .orders.filter((order) => order.portalUserId === portalUserId)
+    .sort(
+      (a, b) => new Date(b.orderDate).getTime() - new Date(a.orderDate).getTime()
+    )
+    .map(({ _id, orderNumber, orderItems, totalAmount, status, orderDate, notes, createdAt, updatedAt }) => ({
+      _id,
+      orderNumber,
+      orderItems,
+      totalAmount,
+      status,
+      orderDate,
+      notes,
+      createdAt,
+      updatedAt,
+    }));
+};
+
+export const getPortalOrder = async (
+  id: string,
+  portalUserId: string
+) => {
+  if (getDatabaseState().mode === 'mongodb') {
+    const order = await Order.findOne({ _id: id, portalUserId })
+      .select('orderNumber orderItems totalAmount status orderDate notes createdAt updatedAt')
+      .lean();
+    if (!order) throw new AppError('Order not found.', 404);
+    return order;
+  }
+  const order = readLocalStore().orders.find(
+    (item) => item._id === id && item.portalUserId === portalUserId
+  );
+  if (!order) throw new AppError('Order not found.', 404);
+  const { _id, orderNumber, orderItems, totalAmount, status, orderDate, notes, createdAt, updatedAt } = order;
+  return { _id, orderNumber, orderItems, totalAmount, status, orderDate, notes, createdAt, updatedAt };
 };
 
 export const createOrder = async (payload: {
-  customerId: string;
+  customerId?: string;
+  portalUserId?: string;
   orderItems: Array<{ productId: string; quantity: number }>;
   status?: OrderStatus;
   orderDate?: string;
@@ -852,10 +1159,18 @@ export const createOrder = async (payload: {
   const { mode } = getDatabaseState();
 
   if (mode === 'mongodb') {
-    return runMongoTransaction(async (session) => {
-      const customer = await Customer.findById(payload.customerId).session(session);
-      if (!customer || customer.isArchived) {
+    return runMongoTransaction(async (session, journal) => {
+      if (payload.customerId && payload.portalUserId) {
+        throw new AppError('An order must belong to either a customer or a portal user.', 400);
+      }
+      const customer = payload.customerId
+        ? await Customer.findById(payload.customerId).session(session)
+        : null;
+      if (payload.customerId && (!customer || customer.isArchived)) {
         throw new AppError('Selected customer was not found or is archived.', 404);
+      }
+      if (!customer && !payload.portalUserId) {
+        throw new AppError('A customer or portal account is required for an order.', 400);
       }
 
       const productIds = consolidated.map((i) => i.productId);
@@ -881,6 +1196,7 @@ export const createOrder = async (payload: {
           );
         }
         if (shouldDeduct) {
+          await journal.snapshot('products', product._id);
           product.stockQuantity -= item.quantity;
           await product.save({ session });
         }
@@ -898,12 +1214,16 @@ export const createOrder = async (payload: {
       );
       const count = await Order.countDocuments().session(session);
       const orderNumber = formatOrderNumber(101 + count);
+      const orderId = new mongoose.Types.ObjectId();
+      await journal.snapshot('orders', orderId);
 
       const [created] = await Order.create(
         [
           {
+            _id: orderId,
             orderNumber,
-            customerId: customer._id,
+            customerId: customer?._id ?? null,
+            portalUserId: payload.portalUserId ?? null,
             orderItems: builtItems,
             totalAmount,
             status: targetStatus,
@@ -917,17 +1237,30 @@ export const createOrder = async (payload: {
 
       const populated = await Order.findById(created._id)
         .populate('customerId', 'fullName email contactNumber address')
+        .populate('portalUserId', 'fullName email contactNumber address')
         .session(session)
         .lean();
-      return { ...populated, customer: populated?.customerId };
+      return {
+        ...populated,
+        customer: populated?.customerId,
+        portalUser: populated?.portalUserId,
+      };
     });
   }
 
   // Local persistent store atomic operation
   const store = readLocalStore();
-  const customer = store.customers.find((c) => c._id === payload.customerId);
-  if (!customer || customer.isArchived) {
+  if (payload.customerId && payload.portalUserId) {
+    throw new AppError('An order must belong to either a customer or a portal user.', 400);
+  }
+  const customer = payload.customerId
+    ? store.customers.find((c) => c._id === payload.customerId) || null
+    : null;
+  if (payload.customerId && (!customer || customer.isArchived)) {
     throw new AppError('Selected customer was not found or is archived.', 404);
+  }
+  if (!customer && !payload.portalUserId) {
+    throw new AppError('A customer or portal account is required for an order.', 400);
   }
 
   const productMap = new Map(store.products.map((p) => [p._id, p]));
@@ -975,7 +1308,8 @@ export const createOrder = async (payload: {
   const created: LocalOrder = {
     _id: generateObjectId(),
     orderNumber: formatOrderNumber(store.orderCounter),
-    customerId: customer._id,
+    customerId: customer?._id ?? null,
+    portalUserId: payload.portalUserId,
     orderItems: builtItems,
     totalAmount,
     status: targetStatus,
@@ -991,7 +1325,13 @@ export const createOrder = async (payload: {
   store.orders.unshift(created);
   writeLocalStore(store);
 
-  return { ...created, customer };
+  const user = payload.portalUserId
+    ? store.users.find((item) => item._id === payload.portalUserId)
+    : null;
+  const portalUser = user
+    ? { _id: user._id, fullName: user.fullName, email: user.email }
+    : null;
+  return { ...created, customer, portalUser };
 };
 
 export const updateOrder = async (
@@ -1007,9 +1347,10 @@ export const updateOrder = async (
   const { mode } = getDatabaseState();
 
   if (mode === 'mongodb') {
-    return runMongoTransaction(async (session) => {
+    return runMongoTransaction(async (session, journal) => {
       const existing = await Order.findById(id).session(session);
       if (!existing) throw new AppError('Order not found', 404);
+      await journal.snapshot('orders', existing._id);
 
       const newStatus: OrderStatus = payload.status || existing.status;
       const oldDeducted = existing.stockDeducted;
@@ -1080,6 +1421,7 @@ export const updateOrder = async (
         const newHeld = newQtyMap.get(pid) || 0;
         const delta = oldHeld - newHeld;
         if (delta !== 0) {
+          await journal.snapshot('products', product._id);
           product.stockQuantity += delta;
           await product.save({ session });
         }
@@ -1254,12 +1596,17 @@ export const deleteOrder = async (id: string) => {
   const { mode } = getDatabaseState();
 
   if (mode === 'mongodb') {
-    return runMongoTransaction(async (session) => {
+    return runMongoTransaction(async (session, journal) => {
       const existing = await Order.findById(id).session(session);
       if (!existing) throw new AppError('Order not found', 404);
+      await journal.snapshot('orders', existing._id);
 
       if (existing.stockDeducted) {
         for (const item of existing.orderItems) {
+          await journal.snapshot(
+            'products',
+            new mongoose.Types.ObjectId(String(item.productId))
+          );
           await Product.findByIdAndUpdate(
             item.productId,
             { $inc: { stockQuantity: item.quantity } },
@@ -1322,7 +1669,9 @@ const loadNormalizedEntities = async () => {
   const orders = store.orders
     .map((o) => ({
       ...o,
-      customerId: customerMap.get(o.customerId) || null,
+      customerId: o.customerId
+        ? customerMap.get(o.customerId) || null
+        : null,
     }))
     .sort(
       (a, b) => new Date(b.orderDate).getTime() - new Date(a.orderDate).getTime()

@@ -8,7 +8,7 @@ interface OrderFormProps {
   customers: Customer[];
   products: Product[];
   onSubmit: (values: {
-    customerId: string;
+    customerId?: string;
     orderItems: Array<{ productId: string; quantity: number }>;
     status: OrderStatus;
     notes?: string;
@@ -37,12 +37,13 @@ export const OrderForm: React.FC<OrderFormProps> = ({
   onCancel,
   submitting = false,
 }) => {
-  const initialCustomerId =
-    initialData && typeof initialData.customerId === 'object' && initialData.customerId
+  const initialCustomerId = initialData
+    ? typeof initialData.customerId === 'object' && initialData.customerId
       ? initialData.customerId._id
-      : typeof initialData?.customerId === 'string'
+      : typeof initialData.customerId === 'string'
         ? initialData.customerId
-        : customers[0]?._id || '';
+        : ''
+    : customers[0]?._id || '';
 
   const [customerId, setCustomerId] = useState(initialCustomerId);
   const [status, setStatus] = useState<OrderStatus>(
@@ -138,7 +139,7 @@ export const OrderForm: React.FC<OrderFormProps> = ({
     e.preventDefault();
     setError(null);
 
-    if (!customerId) {
+    if (!customerId && !initialData?.portalUser) {
       setError('Please select a customer.');
       return;
     }
@@ -181,14 +182,17 @@ export const OrderForm: React.FC<OrderFormProps> = ({
     }
 
     await onSubmit({
-      customerId,
+      customerId: customerId || undefined,
       orderItems: lines,
       status,
       notes: notes.trim(),
     });
   };
 
-  if (customers.length === 0 || products.length === 0) {
+  if (
+    (customers.length === 0 && !initialData?.portalUser) ||
+    products.length === 0
+  ) {
     return (
       <div className="py-6 text-center space-y-3">
         <p className="text-sm text-[var(--color-ink-muted)]">
@@ -220,21 +224,37 @@ export const OrderForm: React.FC<OrderFormProps> = ({
 
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
         <div>
-          <label className="block text-xs font-medium text-[var(--color-ink-muted)] mb-1.5">
-            Customer
-          </label>
-          <select
-            value={customerId}
-            onChange={(e) => setCustomerId(e.target.value)}
-            required
-            className="w-full px-3.5 py-2.5 rounded-xl border border-[var(--color-border-strong)] bg-[var(--color-surface-white)] text-sm text-[var(--color-ink)] focus:outline-none focus:ring-2 focus:ring-[#1E3B2F]/30 focus:border-[#1E3B2F]"
-          >
-            {customers.map((c) => (
-              <option key={c._id} value={c._id}>
-                {c.fullName} — {c.email}
-              </option>
-            ))}
-          </select>
+          {initialData?.portalUser ? (
+            <div className="rounded-xl border border-[var(--color-border)] bg-[var(--color-surface-white)] px-3.5 py-2.5">
+              <span className="block text-xs font-medium text-[var(--color-ink-muted)]">
+                Customer account
+              </span>
+              <span className="mt-1 block text-sm text-[var(--color-ink)]">
+                {initialData.portalUser.fullName}
+              </span>
+              <span className="block text-xs text-[var(--color-ink-subtle)]">
+                {initialData.portalUser.email}
+              </span>
+            </div>
+          ) : (
+            <>
+              <label className="block text-xs font-medium text-[var(--color-ink-muted)] mb-1.5">
+                Customer
+              </label>
+              <select
+                value={customerId}
+                onChange={(e) => setCustomerId(e.target.value)}
+                required
+                className="w-full px-3.5 py-2.5 rounded-xl border border-[var(--color-border-strong)] bg-[var(--color-surface-white)] text-sm text-[var(--color-ink)] focus:outline-none focus:ring-2 focus:ring-[#1E3B2F]/30 focus:border-[#1E3B2F]"
+              >
+                {customers.map((c) => (
+                  <option key={c._id} value={c._id}>
+                    {c.fullName} — {c.email}
+                  </option>
+                ))}
+              </select>
+            </>
+          )}
         </div>
 
         <div>

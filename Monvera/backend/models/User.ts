@@ -1,4 +1,5 @@
 import mongoose, { Document, Model, Schema } from 'mongoose';
+import { STAFF_MODULES } from '../types/permissions.js';
 
 export interface IUser extends Document {
   fullName: string;
@@ -6,6 +7,9 @@ export interface IUser extends Document {
   passwordHash: string;
   role: string;
   initials: string;
+  permissions: string[];
+  contactNumber?: string;
+  address?: string;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -33,7 +37,7 @@ const userSchema = new Schema<IUser>(
     },
     role: {
       type: String,
-      default: 'Proprietor',
+      default: 'User',
       trim: true,
     },
     initials: {
@@ -41,6 +45,22 @@ const userSchema = new Schema<IUser>(
       default: 'JB',
       trim: true,
       maxlength: 4,
+    },
+    permissions: {
+      type: [{ type: String, enum: STAFF_MODULES }],
+      default: [],
+    },
+    contactNumber: {
+      type: String,
+      trim: true,
+      maxlength: 32,
+      default: '',
+    },
+    address: {
+      type: String,
+      trim: true,
+      maxlength: 300,
+      default: '',
     },
   },
   { timestamps: true }

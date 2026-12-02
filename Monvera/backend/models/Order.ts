@@ -12,7 +12,8 @@ export interface IOrderItem {
 
 export interface IOrder extends Document {
   orderNumber: string;
-  customerId: Types.ObjectId;
+  customerId: Types.ObjectId | null;
+  portalUserId?: Types.ObjectId | null;
   orderItems: IOrderItem[];
   totalAmount: number;
   status: OrderStatus;
@@ -69,7 +70,13 @@ const orderSchema = new Schema<IOrder>(
     customerId: {
       type: Schema.Types.ObjectId,
       ref: 'Customer',
-      required: [true, 'Customer is required'],
+      default: null,
+      index: true,
+    },
+    portalUserId: {
+      type: Schema.Types.ObjectId,
+      ref: 'User',
+      default: null,
       index: true,
     },
     orderItems: {

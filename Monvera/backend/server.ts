@@ -2,13 +2,18 @@ import dotenv from 'dotenv';
 dotenv.config();
 
 import { connectDB } from './config/db.js';
+import { assertAuthSecretConfigured, ensureInitialProprietor } from './services/authService.js';
+import { recoverPendingOrderMutations } from './services/businessService.js';
 import { seedInitialDataIfEmpty } from './services/seedService.js';
 import { createApiApp } from './app.js';
 
 const PORT = Number(process.env.BACKEND_PORT || process.env.PORT || 5000);
 
 const startStandaloneServer = async () => {
+  assertAuthSecretConfigured();
   await connectDB();
+  await recoverPendingOrderMutations();
+  await ensureInitialProprietor();
   await seedInitialDataIfEmpty();
   const app = createApiApp();
   const server = app.listen(PORT, '0.0.0.0', () => {

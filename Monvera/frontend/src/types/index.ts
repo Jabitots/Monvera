@@ -1,4 +1,5 @@
 export type OrderStatus = 'Pending' | 'Processing' | 'Completed' | 'Cancelled';
+export type StaffModule = 'products' | 'customers' | 'orders';
 
 export interface Product {
   _id: string;
@@ -40,6 +41,14 @@ export interface Order {
   orderNumber: string;
   customerId: string | Customer | null;
   customer?: Customer | null;
+  portalUserId?: string | null;
+  portalUser?: {
+    _id: string;
+    fullName: string;
+    email: string;
+    contactNumber?: string;
+    address?: string;
+  } | null;
   orderItems: OrderItem[];
   totalAmount: number;
   status: OrderStatus;
@@ -112,5 +121,28 @@ export interface AuthUser {
   email: string;
   role: string;
   initials: string;
+  permissions: StaffModule[];
+  contactNumber: string;
+  address: string;
   createdAt: string;
+}
+
+export interface PortalProduct {
+  _id: string;
+  productName: string;
+  description: string;
+  category: string;
+  price: number;
+  image: string;
+  isAvailable: true;
+}
+
+export interface PortalOrder {
+  _id: string;
+  orderNumber: string;
+  orderItems: OrderItem[];
+  totalAmount: number;
+  status: OrderStatus;
+  orderDate: string;
+  notes?: string;
 }

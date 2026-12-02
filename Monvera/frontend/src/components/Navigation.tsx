@@ -1,24 +1,38 @@
 import React from 'react';
 import { NavLink, useLocation } from 'react-router-dom';
 import { motion } from 'motion/react';
-import { LayoutGrid, Package, ReceiptText, Users } from 'lucide-react';
+import { LayoutGrid, Package, ReceiptText, UserRoundCog, Users } from 'lucide-react';
 import { EDITORIAL_EASE } from './MotionPrimitives';
+import { useAuth } from '../hooks/useAuth';
+import { StaffModule } from '../types';
 
 interface NavItem {
   to: string;
   label: string;
   icon: React.ComponentType<{ className?: string; strokeWidth?: number }>;
+  module?: StaffModule;
+  proprietorOnly?: boolean;
 }
 
 const NAV_ITEMS: NavItem[] = [
-  { to: '/', label: 'Dashboard', icon: LayoutGrid },
-  { to: '/products', label: 'Products', icon: Package },
-  { to: '/orders', label: 'Orders', icon: ReceiptText },
-  { to: '/customers', label: 'Customers', icon: Users },
+  { to: '/', label: 'Dashboard', icon: LayoutGrid, proprietorOnly: true },
+  { to: '/products', label: 'Products', icon: Package, module: 'products' },
+  { to: '/orders', label: 'Orders', icon: ReceiptText, module: 'orders' },
+  { to: '/customers', label: 'Customers', icon: Users, module: 'customers' },
+  { to: '/team', label: 'Team', icon: UserRoundCog, proprietorOnly: true },
 ];
 
 export const Navigation: React.FC = () => {
   const location = useLocation();
+  const { user } = useAuth();
+  const visibleItems = NAV_ITEMS.filter((item) => {
+    if (user?.role === 'Proprietor') return true;
+    return (
+      user?.role === 'Staff' &&
+      !item.proprietorOnly &&
+      Boolean(item.module && user.permissions.includes(item.module))
+    );
+  });
 
   const isRouteActive = (to: string) =>
     to === '/' ? location.pathname === '/' : location.pathname.startsWith(to);
@@ -47,9 +61,9 @@ export const Navigation: React.FC = () => {
           </span>
         </NavLink>
 
-        {/* Exactly Four Navigation Destinations with Sliding Active Indicator */}
+        {/* Role-filtered navigation destinations with a sliding active indicator */}
         <nav className="flex flex-col items-center gap-3 w-full">
-          {NAV_ITEMS.map((item) => {
+          {visibleItems.map((item) => {
             const Icon = item.icon;
             const active = isRouteActive(item.to);
             return (
@@ -99,7 +113,7 @@ export const Navigation: React.FC = () => {
         aria-label="Mobile Navigation"
         className="lg:hidden fixed bottom-3 left-3 right-3 z-40 h-14 px-2 rounded-2xl bg-[#1E3B2F] text-[#F5F0E6] shadow-[0_10px_28px_rgba(24,37,30,0.24)] border border-white/10 flex items-center justify-around"
       >
-        {NAV_ITEMS.map((item) => {
+        {visibleItems.map((item) => {
           const Icon = item.icon;
           const active = isRouteActive(item.to);
           return (

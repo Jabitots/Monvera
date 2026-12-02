@@ -9,6 +9,9 @@ import {
   OrderStatus,
   PaginatedResponse,
   Product,
+  PortalOrder,
+  PortalProduct,
+  StaffModule,
   TopProduct,
 } from '../types';
 
@@ -33,6 +36,14 @@ export const clearStoredToken = (): void => {
   sessionStorage.removeItem(AUTH_TOKEN_KEY);
 };
 
+const publicApiClient = axios.create({
+  baseURL: '/api',
+  timeout: 15000,
+  headers: {
+    'Content-Type': 'application/json',
+  },
+});
+
 export const apiClient = axios.create({
   baseURL: '/api',
   timeout: 15000,
@@ -43,7 +54,7 @@ export const apiClient = axios.create({
 
 apiClient.interceptors.request.use((config) => {
   const token = getStoredToken();
-  if (token) {
+  if (token && !config.headers.Authorization) {
     config.headers.Authorization = `Bearer ${token}`;
   }
   return config;
@@ -335,25 +346,62 @@ export const uploadApi = {
 
 export const authApi = {
   login: async (payload: { email: string; password: string }) => {
-    const res = await apiClient.post<{
+    const res = await publicApiClient.post<{
       success: boolean;
       message: string;
       data: { user: AuthUser; token: string };
     }>('/auth/login', payload);
     return res.data.data;
   },
+  signup: async (payload: {
+    fullName: string;
+    email: string;
+    password: string;
+  }) => {
+    const res = await publicApiClient.post<{
+      success: boolean;
+      message: string;
+      data: { user: AuthUser };
+    }>('/auth/signup', payload);
+    return res.data.data;
+  },
   register: async (payload: {
     fullName: string;
     email: string;
     password: string;
-    role?: string;
-  }) => {
+    permissions?: StaffModule[];
+  }, token?: string) => {
     const res = await apiClient.post<{
       success: boolean;
       message: string;
-      data: { user: AuthUser; token: string };
-    }>('/auth/register', payload);
+      data: { user: AuthUser };
+    }>('/auth/register', payload, {
+      headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+    });
     return res.data.data;
+  },
+  listStaff: async () => {
+    const res = await apiClient.get<{
+      success: boolean;
+      data: { users: AuthUser[] };
+    }>('/auth/staff');
+    return res.data.data.users;
+  },
+  updateStaffPermissions: async (id: string, permissions: StaffModule[]) => {
+    const res = await apiClient.patch<{
+      success: boolean;
+      message: string;
+      data: { user: AuthUser };
+    }>(`/auth/staff/${id}/permissions`, { permissions });
+    return res.data.data.user;
+  },
+  logout: async (token?: string) => {
+    const res = await apiClient.post<{ success: boolean; message: string }>(
+      '/auth/logout',
+      undefined,
+      { headers: token ? { Authorization: `Bearer ${token}` } : undefined }
+    );
+    return res.data;
   },
   me: async () => {
     const res = await apiClient.get<{
@@ -361,5 +409,51 @@ export const authApi = {
       data: { user: AuthUser };
     }>('/auth/me');
     return res.data.data.user;
+  },
+};
+
+export const portalApi = {
+  catalog: async (params?: { search?: string; page?: number; limit?: number }) => {
+    const res = await apiClient.get<{
+      success: boolean;
+      data: PaginatedResponse<PortalProduct> & { categories: string[] };
+    }>('/portal/catalog', { params });
+    return res.data.data;
+  },
+  profile: async () => {
+    const res = await apiClient.get<{
+      success: boolean;
+      data: { user: AuthUser };
+    }>('/portal/profile');
+    return res.data.data.user;
+  },
+  updateProfile: async (payload: {
+    fullName: string;
+    contactNumber: string;
+    address: string;
+  }) => {
+    const res = await apiClient.put<{
+      success: boolean;
+      message: string;
+      data: { user: AuthUser };
+    }>('/portal/profile', payload);
+    return res.data.data.user;
+  },
+  myOrders: async () => {
+    const res = await apiClient.get<{
+      success: boolean;
+      data: { orders: PortalOrder[] };
+    }>('/portal/orders');
+    return res.data.data.orders;
+  },
+  submitOrder: async (
+    orderItems: Array<{ productId: string; quantity: number }>
+  ) => {
+    const res = await apiClient.post<{
+      success: boolean;
+      message: string;
+      data: { order: PortalOrder };
+    }>('/portal/orders', { orderItems });
+    return res.data;
   },
 };

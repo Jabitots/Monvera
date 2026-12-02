@@ -37,7 +37,8 @@ export interface LocalOrderItem {
 export interface LocalOrder {
   _id: string;
   orderNumber: string;
-  customerId: string;
+  customerId: string | null;
+  portalUserId?: string;
   orderItems: LocalOrderItem[];
   totalAmount: number;
   status: 'Pending' | 'Processing' | 'Completed' | 'Cancelled';
@@ -55,6 +56,9 @@ export interface LocalUser {
   passwordHash: string;
   role: string;
   initials: string;
+  permissions?: string[];
+  contactNumber?: string;
+  address?: string;
   createdAt: string;
   updatedAt: string;
 }

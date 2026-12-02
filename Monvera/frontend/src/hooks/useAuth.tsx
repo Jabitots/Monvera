@@ -5,14 +5,14 @@ import React, {
   useEffect,
   useState,
 } from 'react';
+import { useToast } from './useToast';
 import {
-  clearSessionUser,
-  createAccountLocal,
-  getStoredAccounts,
-  getStoredSessionUser,
-  saveSessionUser,
-  signInLocal,
-} from '../services/localAuth';
+  authApi,
+  clearStoredToken,
+  extractApiError,
+  getStoredToken,
+  setStoredToken,
+} from '../services/api';
 import { AuthUser } from '../types';
 
 interface AuthContextValue {
@@ -24,15 +24,8 @@ interface AuthContextValue {
     remember?: boolean,
     onBeforeCommit?: () => Promise<void>
   ) => Promise<void>;
-  register: (
-    payload: {
-      email: string;
-      password: string;
-      remember?: boolean;
-    },
-    onBeforeCommit?: () => Promise<void>
-  ) => Promise<void>;
-  logout: () => void;
+  logout: () => Promise<void>;
+  updateAuthenticatedUser: (user: AuthUser) => void;
 }
 
 const AuthContext = createContext<AuthContextValue | undefined>(undefined);
@@ -40,30 +33,52 @@ const AuthContext = createContext<AuthContextValue | undefined>(undefined);
 export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({
   children,
 }) => {
+  const { notify } = useToast();
   const [user, setUser] = useState<AuthUser | null>(null);
   const [loading, setLoading] = useState(true);
 
-  const logout = useCallback(() => {
-    clearSessionUser();
-    setUser(null);
+  const logout = useCallback(async () => {
+    try {
+      if (getStoredToken()) await authApi.logout();
+    } finally {
+      clearStoredToken();
+      setUser(null);
+    }
   }, []);
 
   useEffect(() => {
-    // Seed default admin account into local data store & restore active session if present
-    getStoredAccounts();
-    const existing = getStoredSessionUser();
-    setUser(existing);
-    setLoading(false);
-
     const handleUnauthorized = () => {
-      clearSessionUser();
+      clearStoredToken();
       setUser(null);
     };
     window.addEventListener('verdant:unauthorized', handleUnauthorized);
+
+    if (!getStoredToken()) {
+      setLoading(false);
+      return () => {
+        window.removeEventListener('verdant:unauthorized', handleUnauthorized);
+      };
+    }
+
+    let active = true;
+    authApi
+      .me()
+      .then((authenticatedUser) => {
+        if (active) setUser(authenticatedUser);
+      })
+      .catch((error: unknown) => {
+        const info = extractApiError(error);
+        if (info.status !== 401) notify(info.message, 'error');
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+
     return () => {
+      active = false;
       window.removeEventListener('verdant:unauthorized', handleUnauthorized);
     };
-  }, []);
+  }, [notify]);
 
   const login = useCallback(
     async (
@@ -72,37 +87,24 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({
       remember = true,
       onBeforeCommit?: () => Promise<void>
     ) => {
-      const authenticated = await signInLocal(email, password);
+      const authenticated = await authApi.login({ email, password });
       if (onBeforeCommit) {
         await onBeforeCommit();
       }
-      saveSessionUser(authenticated, remember);
-      setUser(authenticated);
+      setStoredToken(authenticated.token, remember);
+      setUser(authenticated.user);
     },
     []
   );
 
-  const register = useCallback(
-    async (
-      payload: {
-        email: string;
-        password: string;
-        remember?: boolean;
-      },
-      onBeforeCommit?: () => Promise<void>
-    ) => {
-      const created = await createAccountLocal(payload.email, payload.password);
-      if (onBeforeCommit) {
-        await onBeforeCommit();
-      }
-      saveSessionUser(created, payload.remember ?? true);
-      setUser(created);
-    },
-    []
-  );
+  const updateAuthenticatedUser = useCallback((updatedUser: AuthUser) => {
+    setUser(updatedUser);
+  }, []);
 
   return (
-    <AuthContext.Provider value={{ user, loading, login, register, logout }}>
+    <AuthContext.Provider
+      value={{ user, loading, login, logout, updateAuthenticatedUser }}
+    >
       {children}
     </AuthContext.Provider>
   );

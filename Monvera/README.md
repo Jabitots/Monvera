@@ -16,7 +16,7 @@ An editorial-inspired full-stack **MERN** (MongoDB, Express.js, React, Node.js) 
 │   ├── config/db.ts                  # MongoDB connection & transaction detection
 │   ├── controllers/                  # RESTful route controllers
 │   ├── middleware/                   # Validation & centralized error handling
-│   ├── models/                       # Mongoose schemas (Product, Customer, Order)
+│   ├── models/                       # Mongoose schemas, sessions & mutation recovery
 │   ├── routes/                       # Express API routers
 │   ├── services/                     # Business logic, inventory rules & seed service
 │   ├── app.ts                        # Express API application & Multer upload setup
@@ -46,13 +46,14 @@ An editorial-inspired full-stack **MERN** (MongoDB, Express.js, React, Node.js) 
    ```
 
 2. **Configure environment variables**
-   Copy `.env.example` to `.env` and set your MongoDB connection string:
+   Copy `.env.example` to `.env`, generate a unique persistent `AUTH_SECRET` with `node -e "console.log(require('crypto').randomBytes(48).toString('base64url'))"`, and keep the secret stable across restarts. The application uses your local MongoDB server; MongoDB Compass is a client for viewing that same database:
    ```env
    PORT=3000
-   MONGODB_URI="mongodb://127.0.0.1:27017/verdant_ledger"
-   SEED_INITIAL_DATA="true"
+   MONGODB_URI=mongodb://localhost:27017/monvera
+   AUTH_SECRET=<unique random value of at least 32 bytes>
+   SEED_INITIAL_DATA=false
    ```
-   *(If `MONGODB_URI` is omitted or unreachable during local preview, the backend automatically persists documents to `.data/verdant_ledger.json` with identical validation and inventory rules.)*
+   Ensure your local MongoDB server is running before starting the application. MongoDB Compass connects to that same server using `mongodb://localhost:27017`. If `MONGODB_URI` is omitted or points outside localhost, the backend uses `mongodb://localhost:27017/monvera`. `SEED_INITIAL_DATA` defaults to false. The server requires `AUTH_SECRET` at startup. Existing users are preserved; if the `users` collection is empty, set `INITIAL_PROPRIETOR_NAME`, `INITIAL_PROPRIETOR_EMAIL`, and a strong `INITIAL_PROPRIETOR_PASSWORD` for one-time setup, then remove those bootstrap values.
 
 3. **Run in development mode**
    ```bash
@@ -68,6 +69,10 @@ An editorial-inspired full-stack **MERN** (MongoDB, Express.js, React, Node.js) 
 
 ## REST API Endpoints
 
+Public self-signup creates a non-admin `User` account with access to the customer portal: available products, cart/order requests, own order history/status, and the user's own profile. Portal order requests are stored in the `orders` collection and use the same inventory synchronization as staff-created orders. Users cannot read CRM customer records or other users' orders. `Staff` access is proprietor-assigned for Products & Inventory, Customers, and Orders; creating/editing order contents also requires Products & Inventory and Customers permissions. Dashboard reports, team management, and staff-account registration are proprietor-only. Business data uses the local MongoDB collections (`products`, `customers`, and `orders`); authenticated sessions are persisted in `auth_sessions` and invalidated by logout. On standalone MongoDB, order create/update/delete uses a persistent pre-image journal (`order_mutation_journal`) and shared inventory mutation lock (`inventory_mutation_locks`) so interrupted writes can be rolled back on startup while product stock changes are serialized with orders. A replica set, when available, uses MongoDB transactions instead.
+
+- **Authentication**: `POST /api/auth/signup` (public User only), `POST /api/auth/login`, `POST /api/auth/register` (Proprietor only), `GET /api/auth/me`, `POST /api/auth/logout`, `GET /api/auth/staff` and `PATCH /api/auth/staff/:id/permissions` (Proprietor only)
+- **Customer portal**: `GET /api/portal/catalog`, `GET|PUT /api/portal/profile`, `GET /api/portal/orders`, `GET /api/portal/orders/:id`, `POST /api/portal/orders` (authenticated User; own profile/orders only)
 - **Products**: `GET /api/products`, `GET /api/products/:id`, `POST /api/products`, `PUT /api/products/:id`, `DELETE /api/products/:id`
 - **Customers**: `GET /api/customers`, `GET /api/customers/:id`, `POST /api/customers`, `PUT /api/customers/:id`, `DELETE /api/customers/:id`
 - **Orders**: `GET /api/orders`, `GET /api/orders/:id`, `POST /api/orders`, `PUT /api/orders/:id`, `DELETE /api/orders/:id`

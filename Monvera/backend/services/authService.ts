@@ -1,15 +1,20 @@
 import crypto from 'crypto';
-import fs from 'fs';
-import path from 'path';
 import { getDatabaseState } from '../config/db.js';
 import { AppError } from '../middleware/errorMiddleware.js';
 import { User } from '../models/User.js';
+import { AuthSession } from '../models/AuthSession.js';
 import {
   generateObjectId,
   LocalUser,
   readLocalStore,
   writeLocalStore,
 } from './localStore.js';
+import {
+  DEFAULT_STAFF_MODULES,
+  isStaffModule,
+  STAFF_MODULES,
+  StaffModule,
+} from '../types/permissions.js';
 
 export interface SafeUserDTO {
   _id: string;
@@ -17,31 +22,22 @@ export interface SafeUserDTO {
   email: string;
   role: string;
   initials: string;
+  permissions: StaffModule[];
+  contactNumber: string;
+  address: string;
   createdAt: string | Date;
 }
 
-const SECRET_FILE = path.resolve(process.cwd(), '.data', '.auth_secret');
-let cachedSecret: string | null = null;
-
 const getAuthSecret = (): string => {
-  if (process.env.AUTH_SECRET?.trim()) {
-    return process.env.AUTH_SECRET.trim();
+  const secret = process.env.AUTH_SECRET?.trim();
+  if (!secret || Buffer.byteLength(secret, 'utf8') < 32) {
+    throw new Error('AUTH_SECRET must be configured with at least 32 bytes of persistent random data.');
   }
-  if (cachedSecret) return cachedSecret;
-  try {
-    const dir = path.dirname(SECRET_FILE);
-    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-    if (fs.existsSync(SECRET_FILE)) {
-      cachedSecret = fs.readFileSync(SECRET_FILE, 'utf-8').trim();
-      if (cachedSecret) return cachedSecret;
-    }
-    cachedSecret = crypto.randomBytes(32).toString('hex');
-    fs.writeFileSync(SECRET_FILE, cachedSecret, 'utf-8');
-    return cachedSecret;
-  } catch {
-    cachedSecret = 'verdant-ledger-dev-secret';
-    return cachedSecret;
-  }
+  return secret;
+};
+
+export const assertAuthSecretConfigured = (): void => {
+  getAuthSecret();
 };
 
 export const computeInitials = (fullName: string): string => {
@@ -70,16 +66,23 @@ interface TokenPayload {
   sub: string;
   email: string;
   exp: number;
+  jti: string;
 }
 
-export const signAuthToken = (userId: string, email: string): string => {
+export const signAuthToken = (
+  userId: string,
+  email: string,
+  tokenId: string,
+  expiresAt: number
+): string => {
   const header = Buffer.from(
     JSON.stringify({ alg: 'HS256', typ: 'JWT' })
   ).toString('base64url');
   const payload: TokenPayload = {
     sub: userId,
     email,
-    exp: Math.floor(Date.now() / 1000) + 60 * 60 * 24 * 7, // 7 days
+    exp: expiresAt,
+    jti: tokenId,
   };
   const body = Buffer.from(JSON.stringify(payload)).toString('base64url');
   const signature = crypto
@@ -110,7 +113,11 @@ export const verifyAuthToken = (token: string): TokenPayload => {
   }
 
   let parsed: TokenPayload;
+  let parsedHeader: { alg?: string; typ?: string };
   try {
+    parsedHeader = JSON.parse(
+      Buffer.from(header, 'base64url').toString('utf-8')
+    ) as { alg?: string; typ?: string };
     parsed = JSON.parse(
       Buffer.from(body, 'base64url').toString('utf-8')
     ) as TokenPayload;
@@ -118,10 +125,42 @@ export const verifyAuthToken = (token: string): TokenPayload => {
     throw new AppError('Malformed authentication token.', 401);
   }
 
-  if (!parsed.sub || !parsed.exp || parsed.exp < Math.floor(Date.now() / 1000)) {
+  if (
+    parsedHeader.alg !== 'HS256' ||
+    parsedHeader.typ !== 'JWT' ||
+    typeof parsed.sub !== 'string' ||
+    typeof parsed.email !== 'string' ||
+    typeof parsed.jti !== 'string' ||
+    !parsed.jti ||
+    !Number.isInteger(parsed.exp) ||
+    parsed.exp < Math.floor(Date.now() / 1000)
+  ) {
     throw new AppError('Session has expired. Please sign in again.', 401);
   }
   return parsed;
+};
+
+const createAuthSession = async (
+  userId: string,
+  email: string
+): Promise<string> => {
+  const tokenId = crypto.randomUUID();
+  const expiresAt = Math.floor(Date.now() / 1000) + 60 * 60 * 24 * 7;
+  const token = signAuthToken(userId, email, tokenId, expiresAt);
+  if (getDatabaseState().mode === 'mongodb') {
+    await AuthSession.create({
+      tokenId,
+      userId,
+      expiresAt: new Date(expiresAt * 1000),
+    });
+  }
+  return token;
+};
+
+export const invalidateAuthSession = async (tokenId: string): Promise<void> => {
+  if (getDatabaseState().mode === 'mongodb') {
+    await AuthSession.deleteOne({ tokenId });
+  }
 };
 
 const toSafeUser = (u: {
@@ -130,52 +169,57 @@ const toSafeUser = (u: {
   email: string;
   role: string;
   initials: string;
+  permissions?: unknown;
+  contactNumber?: string;
+  address?: string;
   createdAt: string | Date;
-}): SafeUserDTO => ({
-  _id: String(u._id),
-  fullName: u.fullName,
-  email: u.email,
-  role: u.role,
-  initials: u.initials,
-  createdAt: u.createdAt,
-});
+}): SafeUserDTO => {
+  const permissions = Array.isArray(u.permissions)
+    ? u.permissions.filter(isStaffModule)
+    : [];
+  return {
+    _id: String(u._id),
+    fullName: u.fullName,
+    email: u.email,
+    role: u.role,
+    initials: u.initials,
+    permissions:
+      u.role === 'Proprietor'
+        ? [...STAFF_MODULES]
+        : u.role === 'Staff'
+          ? Array.isArray(u.permissions)
+            ? permissions
+            : [...DEFAULT_STAFF_MODULES]
+          : [],
+    contactNumber: u.contactNumber || '',
+    address: u.address || '',
+    createdAt: u.createdAt,
+  };
+};
 
-export const ensureDefaultUser = async (): Promise<void> => {
+export const ensureInitialProprietor = async (): Promise<void> => {
   const { mode } = getDatabaseState();
-  const defaultEmail = 'jb@alderandloom.com';
-  const defaultPass = 'Atelier2026!';
+  if (mode !== 'mongodb') return;
 
-  if (mode === 'mongodb') {
-    const count = await User.countDocuments();
-    if (count > 0) return;
-    await User.create({
-      fullName: 'JB Hipolito',
-      email: defaultEmail,
-      passwordHash: hashPassword(defaultPass),
-      role: 'Proprietor',
-      initials: 'JB',
-    });
-    console.log(`[Auth] Seeded default proprietor user (${defaultEmail}).`);
-    return;
+  if (await User.exists({})) return;
+
+  const fullName = process.env.INITIAL_PROPRIETOR_NAME?.trim();
+  const email = process.env.INITIAL_PROPRIETOR_EMAIL?.trim().toLowerCase();
+  const password = process.env.INITIAL_PROPRIETOR_PASSWORD;
+  if (!fullName || !email || !password || password.length < 12) {
+    throw new Error(
+      'No proprietor account exists. Set INITIAL_PROPRIETOR_NAME, INITIAL_PROPRIETOR_EMAIL, and an INITIAL_PROPRIETOR_PASSWORD of at least 12 characters for one-time setup.'
+    );
   }
 
-  const store = readLocalStore();
-  if (store.users.length > 0) return;
-
-  const now = new Date().toISOString();
-  const seededUser: LocalUser = {
-    _id: generateObjectId(),
-    fullName: 'JB Hipolito',
-    email: defaultEmail,
-    passwordHash: hashPassword(defaultPass),
+  await User.create({
+    fullName,
+    email,
+    passwordHash: hashPassword(password),
     role: 'Proprietor',
-    initials: 'JB',
-    createdAt: now,
-    updatedAt: now,
-  };
-  store.users.push(seededUser);
-  writeLocalStore(store);
-  console.log(`[Auth] Seeded default proprietor user (${defaultEmail}).`);
+    initials: computeInitials(fullName),
+  });
+  console.log('[Auth] Created the initial proprietor from one-time environment settings.');
 };
 
 export const loginUser = async (payload: {
@@ -192,7 +236,8 @@ export const loginUser = async (payload: {
       throw new AppError('Invalid email address or password.', 401);
     }
     const safe = toSafeUser(user);
-    return { user: safe, token: signAuthToken(safe._id, safe.email) };
+    const token = await createAuthSession(safe._id, safe.email);
+    return { user: safe, token };
   }
 
   const store = readLocalStore();
@@ -201,18 +246,21 @@ export const loginUser = async (payload: {
     throw new AppError('Invalid email address or password.', 401);
   }
   const safe = toSafeUser(user);
-  return { user: safe, token: signAuthToken(safe._id, safe.email) };
+  const token = await createAuthSession(safe._id, safe.email);
+  return { user: safe, token };
 };
 
-export const registerUser = async (payload: {
-  fullName: string;
-  email: string;
-  password: string;
-  role?: string;
-}): Promise<{ user: SafeUserDTO; token: string }> => {
+const registerUserWithRole = async (
+  payload: {
+    fullName: string;
+    email: string;
+    password: string;
+  },
+  role: 'Staff' | 'User',
+  permissions: StaffModule[] = []
+): Promise<SafeUserDTO> => {
   const fullName = payload.fullName.trim();
   const email = payload.email.trim().toLowerCase();
-  const role = payload.role?.trim() || 'Proprietor';
   const initials = computeInitials(fullName);
   const passwordHash = hashPassword(payload.password);
   const { mode } = getDatabaseState();
@@ -227,10 +275,10 @@ export const registerUser = async (payload: {
       email,
       passwordHash,
       role,
+      permissions: role === 'Staff' ? permissions : [],
       initials,
     });
-    const safe = toSafeUser(created);
-    return { user: safe, token: signAuthToken(safe._id, safe.email) };
+    return toSafeUser(created);
   }
 
   const store = readLocalStore();
@@ -245,6 +293,7 @@ export const registerUser = async (payload: {
     email,
     passwordHash,
     role,
+    permissions: role === 'Staff' ? permissions : [],
     initials,
     createdAt: now,
     updatedAt: now,
@@ -252,9 +301,26 @@ export const registerUser = async (payload: {
   store.users.push(created);
   writeLocalStore(store);
 
-  const safe = toSafeUser(created);
-  return { user: safe, token: signAuthToken(safe._id, safe.email) };
+  return toSafeUser(created);
 };
+
+export const registerUser = (payload: {
+  fullName: string;
+  email: string;
+  password: string;
+  permissions?: StaffModule[];
+}): Promise<SafeUserDTO> =>
+  registerUserWithRole(
+    payload,
+    'Staff',
+    payload.permissions ?? [...DEFAULT_STAFF_MODULES]
+  );
+
+export const registerPublicUser = (payload: {
+  fullName: string;
+  email: string;
+  password: string;
+}): Promise<SafeUserDTO> => registerUserWithRole(payload, 'User');
 
 export const getUserById = async (id: string): Promise<SafeUserDTO> => {
   const { mode } = getDatabaseState();
@@ -266,5 +332,65 @@ export const getUserById = async (id: string): Promise<SafeUserDTO> => {
   const store = readLocalStore();
   const user = store.users.find((u) => u._id === id);
   if (!user) throw new AppError('Account not found.', 401);
+  return toSafeUser(user);
+};
+
+export const getStaffUsers = async (): Promise<SafeUserDTO[]> => {
+  if (getDatabaseState().mode === 'mongodb') {
+    const users = await User.find({ role: 'Staff' }).sort({ fullName: 1 }).lean();
+    return users.map(toSafeUser);
+  }
+  return readLocalStore()
+    .users.filter((user) => user.role === 'Staff')
+    .sort((a, b) => a.fullName.localeCompare(b.fullName))
+    .map(toSafeUser);
+};
+
+export const updateStaffPermissions = async (
+  id: string,
+  permissions: StaffModule[]
+): Promise<SafeUserDTO> => {
+  if (getDatabaseState().mode === 'mongodb') {
+    const user = await User.findOneAndUpdate(
+      { _id: id, role: 'Staff' },
+      { $set: { permissions } },
+      { returnDocument: 'after', runValidators: true }
+    ).lean();
+    if (!user) throw new AppError('Staff account not found.', 404);
+    return toSafeUser(user);
+  }
+
+  const store = readLocalStore();
+  const user = store.users.find((item) => item._id === id && item.role === 'Staff');
+  if (!user) throw new AppError('Staff account not found.', 404);
+  user.permissions = permissions;
+  user.updatedAt = new Date().toISOString();
+  writeLocalStore(store);
+  return toSafeUser(user);
+};
+
+export const updateOwnProfile = async (
+  id: string,
+  payload: { fullName: string; contactNumber: string; address: string }
+): Promise<SafeUserDTO> => {
+  const updatedPayload = {
+    ...payload,
+    initials: computeInitials(payload.fullName),
+  };
+  if (getDatabaseState().mode === 'mongodb') {
+    const user = await User.findOneAndUpdate(
+      { _id: id, role: 'User' },
+      { $set: updatedPayload },
+      { returnDocument: 'after', runValidators: true }
+    ).lean();
+    if (!user) throw new AppError('User account not found.', 404);
+    return toSafeUser(user);
+  }
+
+  const store = readLocalStore();
+  const user = store.users.find((item) => item._id === id && item.role === 'User');
+  if (!user) throw new AppError('User account not found.', 404);
+  Object.assign(user, updatedPayload, { updatedAt: new Date().toISOString() });
+  writeLocalStore(store);
   return toSafeUser(user);
 };

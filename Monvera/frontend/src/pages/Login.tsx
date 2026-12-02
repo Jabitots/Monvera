@@ -3,9 +3,11 @@ import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import { ArrowRight, Check, Eye, EyeOff, Loader2 } from 'lucide-react';
 import { useAuth } from '../hooks/useAuth';
 import { useToast } from '../hooks/useToast';
+import { authApi, extractApiError } from '../services/api';
 import { EDITORIAL_EASE, useButtonRipple } from '../components/MotionPrimitives';
+import { StaffModule } from '../types';
 
-type AuthTab = 'login' | 'register';
+type AuthTab = 'login' | 'signup' | 'register';
 type SubmitPhase = 'idle' | 'loading' | 'success';
 
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -104,7 +106,7 @@ const validatePassword = (value: string): string | null => {
 };
 
 export const Login: React.FC = () => {
-  const { login, register } = useAuth();
+  const { login } = useAuth();
   const { notify } = useToast();
   const prefersReduced = useReducedMotion();
   const { ripples, triggerRipple } = useButtonRipple();
@@ -117,20 +119,30 @@ export const Login: React.FC = () => {
   const [rememberMe, setRememberMe] = useState(true);
   const [showLoginPass, setShowLoginPass] = useState(false);
 
-  // Register state
-  const [regEmail, setRegEmail] = useState('');
-  const [regPassword, setRegPassword] = useState('');
-  const [regConfirm, setRegConfirm] = useState('');
-  const [showRegPass, setShowRegPass] = useState(false);
+  // Public non-admin account signup
+  const [signupFullName, setSignupFullName] = useState('');
+  const [signupEmail, setSignupEmail] = useState('');
+  const [signupPassword, setSignupPassword] = useState('');
+  const [signupPasswordConfirm, setSignupPasswordConfirm] = useState('');
+
+  // Proprietor verification and new staff account details
+  const [proprietorEmail, setProprietorEmail] = useState('');
+  const [proprietorPassword, setProprietorPassword] = useState('');
+  const [staffFullName, setStaffFullName] = useState('');
+  const [staffEmail, setStaffEmail] = useState('');
+  const [staffPassword, setStaffPassword] = useState('');
+  const [staffPasswordConfirm, setStaffPasswordConfirm] = useState('');
+  const [staffPermissions, setStaffPermissions] = useState<StaffModule[]>([
+    'products',
+    'customers',
+    'orders',
+  ]);
 
   // Inline validation & auth errors
   const [loginEmailError, setLoginEmailError] = useState<string | null>(null);
   const [loginPasswordError, setLoginPasswordError] = useState<string | null>(
     null
   );
-  const [regEmailError, setRegEmailError] = useState<string | null>(null);
-  const [regPasswordError, setRegPasswordError] = useState<string | null>(null);
-  const [regConfirmError, setRegConfirmError] = useState<string | null>(null);
 
   const [submitPhase, setSubmitPhase] = useState<SubmitPhase>('idle');
   const [authError, setAuthError] = useState<string | null>(null);
@@ -144,9 +156,6 @@ export const Login: React.FC = () => {
     setAuthError(null);
     setLoginEmailError(null);
     setLoginPasswordError(null);
-    setRegEmailError(null);
-    setRegPasswordError(null);
-    setRegConfirmError(null);
   };
 
   const handleSwitchTab = (next: AuthTab) => {
@@ -191,54 +200,127 @@ export const Login: React.FC = () => {
     }
   };
 
-  const handleRegisterSubmit = async (e: React.FormEvent) => {
+  const handleSignupSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setAuthError(null);
-
-    const emailErr = validateEmail(regEmail);
-    const passErr = validatePassword(regPassword);
-    const confirmErr =
-      regPassword !== regConfirm ? 'Passwords do not match.' : null;
-
-    setRegEmailError(emailErr);
-    setRegPasswordError(passErr);
-    setRegConfirmError(confirmErr);
-
-    if (emailErr || passErr || confirmErr) {
-      bumpErrorTick();
+    if (signupFullName.trim().length < 2) {
+      setAuthError('Full name must be at least 2 characters.');
+      return;
+    }
+    if (validateEmail(signupEmail)) {
+      setAuthError('Enter a valid email address.');
+      return;
+    }
+    if (signupPassword.length < 8) {
+      setAuthError('Password must be at least 8 characters.');
+      return;
+    }
+    if (signupPassword !== signupPasswordConfirm) {
+      setAuthError('Passwords do not match.');
       return;
     }
 
-    const startedAt = performance.now();
     setSubmitPhase('loading');
     try {
-      await register(
-        {
-          email: regEmail.trim(),
-          password: regPassword,
-          remember: rememberMe,
-        },
-        async () => {
-          if (!prefersReduced) {
-            const elapsed = performance.now() - startedAt;
-            const remaining = Math.max(0, 1000 - elapsed);
-            if (remaining > 0) await sleep(remaining);
-            setSubmitPhase('success');
-            await sleep(320);
-          }
-        }
+      const created = await authApi.signup({
+        fullName: signupFullName.trim(),
+        email: signupEmail.trim(),
+        password: signupPassword,
+      });
+      setLoginEmail(created.user.email);
+      setLoginPassword('');
+      setSignupPassword('');
+      setSignupPasswordConfirm('');
+      setTab('login');
+      notify(
+        'Account created. Sign in to browse the catalog and place order requests.',
+        'success'
       );
-      notify('Account created and workspace unlocked.', 'success');
     } catch (err) {
-      setSubmitPhase('idle');
-      const message =
-        err instanceof Error ? err.message : 'Unable to create account.';
-      if (message.toLowerCase().includes('already exists')) {
-        setRegEmailError(message);
-      } else {
-        setAuthError(message);
-      }
+      setAuthError(extractApiError(err).message);
       bumpErrorTick();
+    } finally {
+      setSubmitPhase('idle');
+    }
+  };
+
+  const handleRegisterSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAuthError(null);
+    if (validateEmail(proprietorEmail)) {
+      setAuthError('Enter the proprietor account email address.');
+      return;
+    }
+    if (proprietorPassword.length < 6) {
+      setAuthError('Enter the proprietor account password.');
+      return;
+    }
+    if (staffFullName.trim().length < 2) {
+      setAuthError('Staff name must be at least 2 characters.');
+      return;
+    }
+    if (validateEmail(staffEmail)) {
+      setAuthError('Enter a valid staff email address.');
+      return;
+    }
+    if (staffPassword.length < 8) {
+      setAuthError('Staff password must be at least 8 characters.');
+      return;
+    }
+    if (staffPassword !== staffPasswordConfirm) {
+      setAuthError('Staff passwords do not match.');
+      return;
+    }
+    if (staffPermissions.length === 0) {
+      setAuthError('Select at least one staff module.');
+      return;
+    }
+
+    setSubmitPhase('loading');
+    let proprietorToken: string | null = null;
+    let accountCreated = false;
+    try {
+      const ownerSession = await authApi.login({
+        email: proprietorEmail.trim(),
+        password: proprietorPassword,
+      });
+      proprietorToken = ownerSession.token;
+      if (ownerSession.user.role !== 'Proprietor') {
+        throw new Error('Only a proprietor can create staff accounts.');
+      }
+      const created = await authApi.register(
+        {
+          fullName: staffFullName.trim(),
+          email: staffEmail.trim(),
+          password: staffPassword,
+          permissions: staffPermissions,
+        },
+        proprietorToken
+      );
+      accountCreated = true;
+      setLoginEmail(created.user.email);
+      setTab('login');
+      setProprietorPassword('');
+      setStaffPassword('');
+      setStaffPasswordConfirm('');
+      notify('Staff account created. They can now sign in.', 'success');
+    } catch (err) {
+      setAuthError(extractApiError(err).message);
+      bumpErrorTick();
+    } finally {
+      if (proprietorToken) {
+        try {
+          await authApi.logout(proprietorToken);
+        } catch {
+          notify(
+            accountCreated
+              ? 'Staff account was created, but the temporary proprietor session could not be revoked.'
+              : 'The temporary proprietor session could not be revoked.',
+            'error'
+          );
+        }
+      }
+      setSubmitPhase('idle');
     }
   };
 
@@ -396,6 +478,28 @@ export const Login: React.FC = () => {
             <button
               type="button"
               role="tab"
+              aria-selected={tab === 'signup'}
+              onClick={() => handleSwitchTab('signup')}
+              className={`btn-soft relative px-3.5 py-2 rounded-[5px] text-sm font-medium whitespace-nowrap shrink-0 ${
+                tab === 'signup'
+                  ? 'text-[#1E3B2F] bg-[var(--color-surface-cream)]'
+                  : 'text-[var(--color-ink-subtle)] bg-white hover:text-[var(--color-ink)]'
+              }`}
+            >
+              Create Account
+              {tab === 'signup' ? (
+                <motion.span
+                  layoutId="login-active-tab"
+                  transition={{ duration: 0.3, ease: EDITORIAL_EASE }}
+                  aria-hidden="true"
+                  className="absolute -bottom-[9px] left-0 right-0 h-[2px] bg-[#1E3B2F]"
+                />
+              ) : null}
+            </button>
+
+            <button
+              type="button"
+              role="tab"
               aria-selected={tab === 'register'}
               onClick={() => handleSwitchTab('register')}
               className={`btn-soft relative px-3.5 py-2 rounded-[5px] text-sm font-medium whitespace-nowrap shrink-0 ${
@@ -404,7 +508,7 @@ export const Login: React.FC = () => {
                   : 'text-[var(--color-ink-subtle)] bg-white hover:text-[var(--color-ink)]'
               }`}
             >
-              Create Account
+              Request Access
               {tab === 'register' ? (
                 <motion.span
                   layoutId="login-active-tab"
@@ -434,12 +538,16 @@ export const Login: React.FC = () => {
                 <h2 className="font-serif text-3xl font-medium text-[var(--color-forest)]">
                   {tab === 'login'
                     ? 'Sign in to your ledger'
-                    : 'Create staff account'}
+                    : tab === 'signup'
+                      ? 'Create your account'
+                      : 'Request workspace access'}
                 </h2>
                 <p className="mt-1.5 text-sm text-[var(--color-ink-muted)] leading-relaxed">
                   {tab === 'login'
                     ? 'Enter your credentials to access your studio operations.'
-                    : 'Create an account to begin managing catalog and order records.'}
+                    : tab === 'signup'
+                      ? 'Create an account to browse products, place order requests, and track your orders.'
+                      : 'A proprietor can create a staff account for this workspace.'}
                 </p>
               </motion.div>
             </AnimatePresence>
@@ -626,6 +734,72 @@ export const Login: React.FC = () => {
                   </button>
                 </motion.div>
               </motion.form>
+            ) : tab === 'signup' ? (
+              <motion.form
+                key="form-signup"
+                noValidate
+                initial={prefersReduced ? false : { opacity: 0, y: 8 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={prefersReduced ? undefined : { opacity: 0, y: -8 }}
+                transition={{ duration: 0.25, ease: EDITORIAL_EASE }}
+                onSubmit={handleSignupSubmit}
+                className="space-y-5"
+              >
+                <div className="space-y-3">
+                  <FloatingUnderlineInput
+                    id="signup-full-name"
+                    label="Full Name"
+                    autoComplete="name"
+                    value={signupFullName}
+                    onChange={setSignupFullName}
+                  />
+                  <FloatingUnderlineInput
+                    id="signup-email"
+                    label="Email Address"
+                    type="email"
+                    autoComplete="email"
+                    value={signupEmail}
+                    onChange={setSignupEmail}
+                  />
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    <FloatingUnderlineInput
+                      id="signup-password"
+                      label="Password (8+ characters)"
+                      type="password"
+                      autoComplete="new-password"
+                      value={signupPassword}
+                      onChange={setSignupPassword}
+                    />
+                    <FloatingUnderlineInput
+                      id="signup-password-confirm"
+                      label="Confirm Password"
+                      type="password"
+                      autoComplete="new-password"
+                      value={signupPasswordConfirm}
+                      onChange={setSignupPasswordConfirm}
+                    />
+                  </div>
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={submitting}
+                  onClick={triggerRipple}
+                  className="btn-forest btn-shimmer group w-full inline-flex items-center justify-center gap-2 px-5 py-3 rounded-[4px] text-sm font-medium bg-[#1E3B2F] text-[#F5F0E6] hover:bg-[#152B22] disabled:opacity-90 disabled:cursor-wait"
+                >
+                  {submitting ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin-smooth" />
+                      <span>Creating account...</span>
+                    </>
+                  ) : (
+                    <>
+                      <span>Create Account</span>
+                      <ArrowRight className="w-4 h-4 transition-transform duration-200 group-hover:translate-x-1" />
+                    </>
+                  )}
+                </button>
+              </motion.form>
             ) : (
               <motion.form
                 key="form-register"
@@ -637,147 +811,114 @@ export const Login: React.FC = () => {
                 onSubmit={handleRegisterSubmit}
                 className="space-y-5"
               >
-                <FloatingUnderlineInput
-                  id="reg-email"
-                  label="Email Address"
-                  type="email"
-                  autoComplete="email"
-                  value={regEmail}
-                  error={regEmailError}
-                  errorTick={errorTick}
-                  onChange={(val) => {
-                    setRegEmail(val);
-                    if (regEmailError) setRegEmailError(null);
-                    if (authError) setAuthError(null);
-                  }}
-                />
+                <div className="space-y-3">
+                  <p className="text-[11px] font-semibold uppercase tracking-wider text-[var(--color-ink-subtle)]">
+                    Proprietor verification
+                  </p>
+                  <p className="text-xs leading-relaxed text-[var(--color-ink-muted)]">
+                    Use the same email address and password you use to sign in.
+                  </p>
+                  <FloatingUnderlineInput
+                    id="proprietor-email"
+                    label="Proprietor Email Address"
+                    type="email"
+                    autoComplete="username"
+                    value={proprietorEmail}
+                    onChange={setProprietorEmail}
+                  />
+                  <FloatingUnderlineInput
+                    id="proprietor-password"
+                    label="Proprietor Password"
+                    type="password"
+                    autoComplete="current-password"
+                    value={proprietorPassword}
+                    onChange={setProprietorPassword}
+                  />
+                </div>
 
-                <FloatingUnderlineInput
-                  id="reg-password"
-                  label="Password"
-                  type={showRegPass ? 'text' : 'password'}
-                  autoComplete="new-password"
-                  value={regPassword}
-                  error={regPasswordError}
-                  errorTick={errorTick}
-                  onChange={(val) => {
-                    setRegPassword(val);
-                    if (regPasswordError) setRegPasswordError(null);
-                    if (regConfirmError) setRegConfirmError(null);
-                  }}
-                  rightAdornment={
-                    <motion.button
-                      type="button"
-                      onClick={() => setShowRegPass((v) => !v)}
-                      whileTap={prefersReduced ? undefined : { scale: 0.9, rotate: 12 }}
-                      aria-label={
-                        showRegPass ? 'Hide password' : 'Show password'
-                      }
-                      className="btn-soft p-1.5 rounded bg-white text-[var(--color-ink-subtle)] hover:text-[var(--color-forest)]"
+                <div className="space-y-3">
+                  <p className="text-[11px] font-semibold uppercase tracking-wider text-[var(--color-ink-subtle)]">
+                    New staff account
+                  </p>
+                  <FloatingUnderlineInput
+                    id="staff-full-name"
+                    label="Full Name"
+                    autoComplete="name"
+                    value={staffFullName}
+                    onChange={setStaffFullName}
+                  />
+                  <FloatingUnderlineInput
+                    id="staff-email"
+                    label="Staff Email Address"
+                    type="email"
+                    autoComplete="email"
+                    value={staffEmail}
+                    onChange={setStaffEmail}
+                  />
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    <FloatingUnderlineInput
+                      id="staff-password"
+                      label="Password (8+ characters)"
+                      type="password"
+                      autoComplete="new-password"
+                      value={staffPassword}
+                      onChange={setStaffPassword}
+                    />
+                    <FloatingUnderlineInput
+                      id="staff-password-confirm"
+                      label="Confirm Password"
+                      type="password"
+                      autoComplete="new-password"
+                      value={staffPasswordConfirm}
+                      onChange={setStaffPasswordConfirm}
+                    />
+                  </div>
+                </div>
+
+                <fieldset className="space-y-2">
+                  <legend className="text-[11px] font-semibold uppercase tracking-wider text-[var(--color-ink-subtle)]">
+                    Staff module access
+                  </legend>
+                  {([
+                    ['products', 'Products & inventory'],
+                    ['customers', 'Customers'],
+                    ['orders', 'Orders'],
+                  ] as Array<[StaffModule, string]>).map(([permission, label]) => (
+                    <label
+                      key={permission}
+                      className="flex items-center gap-2 text-xs text-[var(--color-ink-muted)]"
                     >
-                      <motion.span
-                        key={showRegPass ? 'reg-eye-off' : 'reg-eye'}
-                        initial={prefersReduced ? false : { scale: 0.75, rotate: -14, opacity: 0.5 }}
-                        animate={{ scale: 1, rotate: 0, opacity: 1 }}
-                        transition={{ duration: 0.2, ease: EDITORIAL_EASE }}
-                        className="block"
-                      >
-                        {showRegPass ? (
-                          <EyeOff className="w-4 h-4" />
-                        ) : (
-                          <Eye className="w-4 h-4" />
-                        )}
-                      </motion.span>
-                    </motion.button>
-                  }
-                />
-
-                <FloatingUnderlineInput
-                  id="reg-confirm"
-                  label="Confirm Password"
-                  type={showRegPass ? 'text' : 'password'}
-                  autoComplete="new-password"
-                  value={regConfirm}
-                  error={regConfirmError}
-                  errorTick={errorTick}
-                  onChange={(val) => {
-                    setRegConfirm(val);
-                    if (regConfirmError) setRegConfirmError(null);
-                  }}
-                />
-
-                <div className="flex items-center justify-between pt-1">
-                  <label className="group inline-flex items-center gap-2.5 text-xs text-[var(--color-ink-muted)] cursor-pointer select-none">
-                    <span className="relative inline-flex items-center justify-center w-4 h-4 rounded-[3px] border border-[var(--color-border-strong)] bg-white transition-all duration-200 focus-within:shadow-[0_0_0_3px_rgba(30,59,47,0.2)]">
                       <input
                         type="checkbox"
-                        checked={rememberMe}
-                        onChange={(e) => setRememberMe(e.target.checked)}
-                        className="peer sr-only"
+                        checked={staffPermissions.includes(permission)}
+                        onChange={(event) => {
+                          setStaffPermissions((current) =>
+                            event.target.checked
+                              ? [...current, permission]
+                              : current.filter((item) => item !== permission)
+                          );
+                        }}
+                        className="accent-[#1E3B2F]"
                       />
-                      <span
-                        aria-hidden="true"
-                        className={`absolute inset-0 rounded-[2px] transition-colors duration-200 ${
-                          rememberMe ? 'bg-[#1E3B2F]' : 'bg-white'
-                        }`}
-                      />
-                      <svg
-                        viewBox="0 0 12 10"
-                        fill="none"
-                        aria-hidden="true"
-                        className="relative z-10 w-2.5 h-2.5"
-                      >
-                        <motion.path
-                          d="M1.5 5.2L4.4 8.1L10.5 1.8"
-                          stroke="#F5F0E6"
-                          strokeWidth="1.8"
-                          strokeLinecap="round"
-                          strokeLinejoin="round"
-                          initial={false}
-                          animate={{
-                            pathLength: rememberMe ? 1 : 0,
-                            opacity: rememberMe ? 1 : 0,
-                          }}
-                          transition={{ duration: 0.22, ease: EDITORIAL_EASE }}
-                        />
-                      </svg>
-                    </span>
-                    <span>Keep me signed in</span>
-                  </label>
-                </div>
+                      {label}
+                    </label>
+                  ))}
+                </fieldset>
 
                 <button
                   type="submit"
                   disabled={submitting}
                   onClick={triggerRipple}
-                  className="btn-forest btn-shimmer group w-full inline-flex items-center justify-center gap-2 px-5 py-3 rounded-[4px] text-sm font-medium bg-[#1E3B2F] text-[#F5F0E6] hover:bg-[#152B22] disabled:opacity-90 disabled:cursor-wait mt-2"
+                  className="btn-forest btn-shimmer group w-full inline-flex items-center justify-center gap-2 px-5 py-3 rounded-[4px] text-sm font-medium bg-[#1E3B2F] text-[#F5F0E6] hover:bg-[#152B22] disabled:opacity-90 disabled:cursor-wait"
                 >
-                  {ripples.map((r) => (
-                    <span
-                      key={r.id}
-                      aria-hidden="true"
-                      className="ripple-dot"
-                      style={{
-                        left: r.x,
-                        top: r.y,
-                        width: r.size,
-                        height: r.size,
-                      }}
-                    />
-                  ))}
                   {submitPhase === 'loading' ? (
                     <>
                       <Loader2 className="w-4 h-4 animate-spin-smooth" />
-                      <span>Creating account...</span>
-                    </>
-                  ) : submitPhase === 'success' ? (
-                    <>
-                      <Check className="w-4 h-4 text-[#C8B48A]" strokeWidth={2.5} />
-                      <span>Workspace ready</span>
+                      <span>Verifying and creating account...</span>
                     </>
                   ) : (
                     <>
-                      <span>Create Account</span>
+                      <span>Create Staff Account</span>
                       <ArrowRight className="w-4 h-4 transition-transform duration-200 group-hover:translate-x-1" />
                     </>
                   )}

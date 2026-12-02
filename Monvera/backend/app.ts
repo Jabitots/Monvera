@@ -9,8 +9,13 @@ import productRoutes from './routes/productRoutes.js';
 import customerRoutes from './routes/customerRoutes.js';
 import orderRoutes from './routes/orderRoutes.js';
 import dashboardRoutes from './routes/dashboardRoutes.js';
+import portalRoutes from './routes/portalRoutes.js';
 import { AppError, errorHandler, notFoundHandler } from './middleware/errorMiddleware.js';
 import { getDatabaseState } from './config/db.js';
+import {
+  requireAuth,
+  requireModulePermission,
+} from './middleware/authMiddleware.js';
 
 const UPLOADS_DIR = path.resolve(process.cwd(), '.data', 'uploads');
 if (!fs.existsSync(UPLOADS_DIR)) {
@@ -87,20 +92,27 @@ export const createApiApp = () => {
 
   // Authentication routes
   app.use('/api/auth', authRoutes);
+  app.use('/api/portal', portalRoutes);
 
   // Product image upload endpoint
-  app.post('/api/upload', upload.single('image'), (req, res, next) => {
-    if (!req.file) {
-      return next(new AppError('No image file provided.', 400));
+  app.post(
+    '/api/upload',
+    requireAuth,
+    requireModulePermission('products'),
+    upload.single('image'),
+    (req, res, next) => {
+      if (!req.file) {
+        return next(new AppError('No image file provided.', 400));
+      }
+      res.status(201).json({
+        success: true,
+        data: {
+          url: `/uploads/${req.file.filename}`,
+          filename: req.file.filename,
+        },
+      });
     }
-    res.status(201).json({
-      success: true,
-      data: {
-        url: `/uploads/${req.file.filename}`,
-        filename: req.file.filename,
-      },
-    });
-  });
+  );
 
   // Core 4 REST API modules
   app.use('/api/products', productRoutes);

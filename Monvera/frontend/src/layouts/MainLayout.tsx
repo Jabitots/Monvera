@@ -5,6 +5,7 @@ interface MainLayoutProps {
   pageTitle: string;
   breadcrumb: string;
   metaInfo?: string;
+  hasNavigation?: boolean;
   children: React.ReactNode;
 }
 
@@ -12,6 +13,7 @@ export const MainLayout: React.FC<MainLayoutProps> = ({
   pageTitle,
   breadcrumb,
   metaInfo,
+  hasNavigation = true,
   children,
 }) => {
   return (
@@ -27,7 +29,11 @@ export const MainLayout: React.FC<MainLayoutProps> = ({
         style={{ animationDelay: '-11s' }}
       />
 
-      <main className="relative z-10 lg:pl-[112px] pb-24 lg:pb-14">
+      <main
+        className={`relative z-10 pb-24 lg:pb-14 ${
+          hasNavigation ? 'lg:pl-[112px]' : ''
+        }`}
+      >
         <div className="max-w-[1360px] mx-auto px-5 sm:px-8 lg:px-10 pt-6 sm:pt-8">
           <Header
             pageTitle={pageTitle}
